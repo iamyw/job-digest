@@ -10,19 +10,23 @@ import re
 import smtplib
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
+import anthropic
 import requests
 from bs4 import BeautifulSoup
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-RECIPIENT    = "yw.wyatt@gmail.com"
-SENDER       = os.environ.get("GMAIL_USER", "")
-APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
-SEEN_FILE    = "seen_jobs.json"
+RECIPIENT        = "yw.wyatt@gmail.com"
+SENDER           = os.environ.get("GMAIL_USER", "")
+APP_PASSWORD     = os.environ.get("GMAIL_APP_PASSWORD", "")
+ANTHROPIC_KEY    = os.environ.get("ANTHROPIC_API_KEY", "")
+SEEN_FILE        = "seen_jobs.json"
+MAX_SCORE_PER_TRACK = 10  # score top N per track to control API cost
 
 HEADERS = {
     "User-Agent": (
@@ -478,6 +482,140 @@ def collect_all_jobs() -> list:
 
     return all_jobs
 
+# ── Wyatt's profile (used for scoring + CV tailoring) ────────────────────────
+
+WYATT_PROFILE = """
+Wyatt Yeung — Executive Headhunter, Hong Kong
+Languages: Cantonese (native), English & Mandarin (near-native), Japanese (conversational)
+
+Experience:
+- Principal Consultant, AI & Quant Finance — Nicoll Curtin (Apr–Jun 2026)
+  Built AI recruitment vertical + quant finance desk. 6 new clients in 2 months.
+  Built custom Microsoft Copilot agents. AI adoption advisory.
+- Associate Partner, Asia — Dean James Rec2Rec (Mar 2024–Aug 2025, Remote APAC)
+  Founding hire. Built agency from zero: 15+ client signings, 7 placements.
+- Senior Consultant, FinTech & Quant Finance — BAH Partners (Mar 2021–Mar 2024, HK)
+  HKD 2.3M revenue in 2023. Placed at Citadel, Millennium, Point72, JPM, GS, MS,
+  OKX, Crypto.com, Bullish, Amber Group, OSL, Hex Trust, DRW Cumberland.
+- Principal Consultant, Tech Sales — Ambitious People Group (Sep 2019–Feb 2021, HK)
+  HKD 2.6M revenue, 21 placements in 2020. #1 Top Biller HK, #6 globally (200+ consultants).
+  Covered: software, cloud, cybersecurity, FinTech, financial data, digital commerce.
+
+Key strengths:
+- Proven revenue generator (HKD 2.3–2.6M biller)
+- Deep network in HK crypto/quant/fintech: Citadel, Millennium, OKX, Crypto.com, etc.
+- Hands-on AI: built Copilot agents, advised firms on AI workflow adoption
+- Trilingual: Cantonese/English/Mandarin — rare in specialist recruitment
+- Greenfield builder: launched desks and agencies from zero twice
+- 360 recruiter: BD + delivery + client management
+"""
+
+WYATT_CV_SUMMARY = """
+Name: Wyatt Yeung
+Role: Executive Headhunter — AI & Quantitative Finance
+Location: Hong Kong
+
+EXPERIENCE:
+• Nicoll Curtin (2026) — Principal Consultant, AI & Quant Finance
+  - Launched AI recruitment vertical; 6 new client accounts in 2 months
+  - Clients: Chinese quant funds, AI labs, financial consulting firms
+  - Built Microsoft Copilot agents; AI adoption advisory
+  - Roles placed: Head of AI, AI Engineer, Quant Researcher, Trading Infrastructure BDM
+
+• Dean James Rec2Rec (2024–2025) — Associate Partner, Asia (Remote)
+  - Founding hire; built Rec2Rec agency from zero
+  - 15+ client signings across HK, SG, JP, AU
+  - 7 placements: Researcher to Associate Director level
+
+• BAH Partners (2021–2024) — Senior Consultant, FinTech & Quant Finance
+  - HKD 2.3M revenue in 2023 as 360 recruiter
+  - Accounts: Nomura, Instinet, BAML, YipitData
+  - Buy-side placements: Citadel, Millennium, Point72, Tower Research Capital
+  - Crypto: Bullish, OKX, Crypto.com, OSL, Hex Trust, Amber Group, DRW Cumberland
+  - Banks: JPMorgan, Morgan Stanley, Goldman Sachs, UBS, CLSA
+
+• Ambitious People Group (2019–2021) — Principal Consultant, Technology Sales
+  - HKD 2.6M revenue & 21 placements in 2020
+  - #1 Top Biller Hong Kong, #6 globally out of 200+ consultants
+  - 20+ new corporate clients
+  - Covered: sales, BD, account management, pre-sales, solution architecture
+
+SKILLS: AI recruitment, Quantitative Finance, FinTech, Microsoft Copilot,
+        AI adoption advisory, greenfield desk build-outs, executive search,
+        client acquisition, APAC markets
+
+LANGUAGES: Cantonese (native), English (near-native), Mandarin (near-native),
+           Japanese (conversational), German (basic)
+
+EDUCATION: BA Translation, Hong Kong Baptist University 2014–2018
+"""
+
+
+def score_job(job: dict) -> dict:
+    """Call Claude Haiku to score job match 1–10 with a one-line reason."""
+    if not ANTHROPIC_KEY:
+        return {"score": 0, "reason": ""}
+    try:
+        client = anthropic.Anthropic(api_key=ANTHROPIC_KEY)
+        msg = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=120,
+            messages=[{"role": "user", "content": f"""Score this job match for Wyatt Yeung (1–10). Be honest — penalise if seniority, industry, or skills don't fit.
+
+WYATT'S PROFILE:
+{WYATT_PROFILE}
+
+JOB:
+Title: {job['title']}
+Company: {job['company']}
+Track: {job['track']}
+Location: {job['location']}
+
+Reply ONLY with valid JSON, no extra text:
+{{"score": 8, "reason": "One sentence explaining the key fit or gap."}}"""}],
+        )
+        return json.loads(msg.content[0].text.strip())
+    except Exception as e:
+        print(f"[WARN] Scoring {job['title']}: {e}")
+        return {"score": 0, "reason": ""}
+
+
+def cv_tailor_url(job: dict) -> str:
+    """Generate a Claude.ai URL pre-filled with a CV tailoring prompt."""
+    prompt = (
+        f"I am applying for the role of {job['title']} at {job['company']} in Hong Kong. "
+        f"Please help me tailor my CV for this specific role.\n\n"
+        f"Here is my CV:\n{WYATT_CV_SUMMARY}\n\n"
+        f"Please:\n"
+        f"1. Identify which experiences and achievements to emphasise for this role\n"
+        f"2. Suggest specific keywords and phrases to include\n"
+        f"3. Recommend how to reorder or reframe bullet points\n"
+        f"4. Flag any gaps and how to address them\n"
+        f"5. Write a tailored 3-sentence profile summary for this application"
+    )
+    return "https://claude.ai/new?q=" + urllib.parse.quote(prompt)
+
+
+def score_all_jobs(jobs_by_track: dict) -> dict:
+    """Score top N jobs per track, add score + cv_url to each job dict."""
+    print("Scoring jobs with Claude...")
+    for track, jobs in jobs_by_track.items():
+        to_score = jobs[:MAX_SCORE_PER_TRACK]
+        for i, job in enumerate(to_score):
+            result      = score_job(job)
+            job["score"]   = result.get("score", 0)
+            job["reason"]  = result.get("reason", "")
+            job["cv_url"]  = cv_tailor_url(job)
+            print(f"  [{track}] {job['title'][:40]} → {job['score']}/10")
+            time.sleep(0.3)  # gentle rate limiting
+        # Jobs beyond MAX_SCORE_PER_TRACK get no score
+        for job in jobs[MAX_SCORE_PER_TRACK:]:
+            job["score"]  = 0
+            job["reason"] = ""
+            job["cv_url"] = cv_tailor_url(job)
+    return jobs_by_track
+
+
 # ── Email builder ─────────────────────────────────────────────────────────────
 
 TRACK_COLORS = {
@@ -516,16 +654,56 @@ def build_email_html(new_jobs: list, run_date: str) -> str:
         jobs = by_track.get(track, [])
         if not jobs:
             continue
-        color = TRACK_COLORS[track]
-        icon  = TRACK_ICONS[track]
-        rows  = ""
-        for j in jobs:
-            loc = f"&nbsp;·&nbsp;<span style='color:#888'>{j['location']}</span>" if j["location"] else ""
+        color     = TRACK_COLORS[track]
+        icon      = TRACK_ICONS[track]
+        # Sort scored jobs first, highest score on top
+        scored    = sorted([j for j in jobs if j.get("score", 0) > 0], key=lambda x: -x["score"])
+        unscored  = [j for j in jobs if j.get("score", 0) == 0]
+        rows = ""
+        for j in scored + unscored:
+            loc        = f"&nbsp;·&nbsp;<span style='color:#999'>{j['location']}</span>" if j["location"] else ""
+            score      = j.get("score", 0)
+            reason     = j.get("reason", "")
+            cv_url     = j.get("cv_url", "")
+
+            # Score badge
+            if score >= 8:
+                badge_bg, badge_txt = "#dcfce7", "#16a34a"
+            elif score >= 6:
+                badge_bg, badge_txt = "#fef9c3", "#a16207"
+            elif score > 0:
+                badge_bg, badge_txt = "#fee2e2", "#dc2626"
+            else:
+                badge_bg = badge_txt = ""
+
+            score_html = ""
+            if score > 0:
+                stars      = "★" * score + "☆" * (10 - score)
+                score_html = f"""
+                <span style="display:inline-block;background:{badge_bg};color:{badge_txt};
+                  font-size:11px;font-weight:700;padding:2px 7px;border-radius:4px;margin-left:6px">
+                  {score}/10
+                </span>"""
+
+            reason_html = f"<br><span style='color:#666;font-size:11px;font-style:italic'>{reason}</span>" if reason else ""
+
+            cv_btn = ""
+            if cv_url:
+                cv_btn = f"""&nbsp;&nbsp;<a href="{cv_url}" style="font-size:11px;color:#fff;background:{color};
+                  padding:2px 8px;border-radius:4px;text-decoration:none;font-weight:600">Tailor CV →</a>"""
+
             rows += f"""
             <tr>
-              <td style="padding:11px 0;border-bottom:1px solid #f0f0f0">
-                <a href="{j['url']}" style="color:{color};font-weight:600;text-decoration:none;font-size:14px">{j['title']}</a><br>
-                <span style="color:#555;font-size:12px">{j['company']}{loc}</span>
+              <td style="padding:12px 0;border-bottom:1px solid #f5f5f5">
+                <div>
+                  <a href="{j['url']}" style="color:{color};font-weight:600;text-decoration:none;font-size:14px">{j['title']}</a>
+                  {score_html}
+                </div>
+                <div style="margin-top:3px">
+                  <span style="color:#555;font-size:12px">{j['company']}{loc}</span>
+                  {cv_btn}
+                </div>
+                {reason_html}
               </td>
             </tr>"""
 
@@ -615,6 +793,23 @@ def main():
         by_track.setdefault(j["track"], []).append(j)
     for t, js in by_track.items():
         print(f"  {t}: {len(js)}")
+
+    # Score jobs + generate CV tailoring links
+    if ANTHROPIC_KEY:
+        score_all_jobs(by_track)
+    else:
+        print("[INFO] No ANTHROPIC_API_KEY — skipping scoring, CV links still generated")
+        for jobs in by_track.values():
+            for job in jobs:
+                job["score"]  = 0
+                job["reason"] = ""
+                job["cv_url"] = cv_tailor_url(job)
+
+    # Flatten back preserving track sort order
+    track_order = ["TA / Recruiter", "Sales / BD", "AI Trainer / Enablement", "Gaming / Esports"]
+    new_jobs = []
+    for t in track_order:
+        new_jobs += by_track.get(t, [])
 
     seen.update(j["id"] for j in all_jobs)
     save_seen(seen)
